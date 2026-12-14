@@ -783,6 +783,7 @@ Return the authenticated user's current plan, usage, and session quota.
         *   `status`: `"active"`, `"cancelled"`, or `"past_due"`
         *   `sessions_used`, `sessions_remaining`, `free_session_limit`: `null` when on Pro plan
         *   `current_period_end`: ISO timestamp or `null` (Pro only)
+        *   `unlimited`: `true` for admin accounts (`role = admin`), whose sessions are never metered — `POST /interview/session` skips the credit check and `sessions_remaining` is reported as `999999`. Session length caps still apply.
 *   **Error Response**:
     *   **Code**: 401 Unauthorized
 
