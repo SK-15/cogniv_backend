@@ -19,6 +19,11 @@ jobs:
       NEON_DATABASE_URL: postgresql://user:pass@127.0.0.1:1/ci
       NEON_AUTH_BASE_URL: https://example.invalid/auth
       APP_SECRET_KEY: ci-test-secret
+      # Provider SDK clients are built at import time and refuse an empty key.
+      OPENAI_API_KEY: ci-dummy
+      ANTHROPIC_API_KEY: ci-dummy
+      GEMINI_API_KEY: ci-dummy
+      DEEPGRAM_API_KEY: ci-dummy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
