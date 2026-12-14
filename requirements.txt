@@ -21,3 +21,4 @@ google-auth==2.55.0
 razorpay==2.0.1
 slowapi==0.1.10
 sentry-sdk[fastapi]==2.71.0
+pypdf==7.3.1

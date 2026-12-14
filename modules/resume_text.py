@@ -12,7 +12,7 @@ def extract_resume_text(*, filename: str | None, data: bytes) -> str:
     Extract plain text from an uploaded resume file in-memory.
 
     Supported:
-      - .pdf  -> PyMuPDF (pymupdf)
+      - .pdf  -> PyMuPDF (pymupdf), falling back to pypdf if unavailable
       - .docx -> python-docx
     """
     if not data:
@@ -28,20 +28,38 @@ def extract_resume_text(*, filename: str | None, data: bytes) -> str:
 
     ext = "." + suffix
     if ext == ".pdf":
-        import fitz  # PyMuPDF
-
         try:
-            doc = fitz.open(stream=data, filetype="pdf")
-        except Exception as e:
-            raise ResumeTextExtractionError(f"Invalid PDF: {e}") from e
+            import fitz  # PyMuPDF
+        except ImportError:
+            fitz = None  # e.g. Termux/ARM hosts with no PyMuPDF build; use pypdf
 
         parts: list[str] = []
-        for page in doc:
+        if fitz is not None:
             try:
-                parts.append(page.get_text("text") or "")
-            except Exception:
-                # If a page fails, continue extracting from others.
-                continue
+                doc = fitz.open(stream=data, filetype="pdf")
+            except Exception as e:
+                raise ResumeTextExtractionError(f"Invalid PDF: {e}") from e
+
+            for page in doc:
+                try:
+                    parts.append(page.get_text("text") or "")
+                except Exception:
+                    # If a page fails, continue extracting from others.
+                    continue
+        else:
+            from pypdf import PdfReader
+
+            try:
+                reader = PdfReader(BytesIO(data))
+                pages = list(reader.pages)
+            except Exception as e:
+                raise ResumeTextExtractionError(f"Invalid PDF: {e}") from e
+
+            for page in pages:
+                try:
+                    parts.append(page.extract_text() or "")
+                except Exception:
+                    continue
         text = "\n".join(parts).strip()
         if not text:
             raise ResumeTextExtractionError("Could not extract text from PDF.")
