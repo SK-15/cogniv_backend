@@ -1,0 +1,91 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # Dummy values: the tests never touch a real database or network.
+      PYTHONPATH: .
+      NEON_DATABASE_URL: postgresql://user:pass@127.0.0.1:1/ci
+      NEON_AUTH_BASE_URL: https://example.invalid/auth
+      APP_SECRET_KEY: ci-test-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Unit tests
+        shell: bash
+        run: |
+          set -o pipefail
+          # The scripts print FAIL but do not always exit non-zero, so check both.
+          for t in test_billing_gate test_launch_hardening test_launch_security; do
+            echo "::group::$t"
+            python "test_cases/$t.py" 2>&1 | tee "/tmp/$t.out"
+            ! grep -q "FAIL" "/tmp/$t.out"
+            echo "::endgroup::"
+          done
+      - name: Deploy scripts self-test
+        run: bash deploy/phone/tests/test_deploy.sh
+
+  deploy:
+    # Only after tests pass, and only for pushes to master (never PRs).
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-phone
+      cancel-in-progress: false
+    env:
+      DEPLOY_URL: https://deploy.cogniv.co.in
+      DEPLOY_HMAC_SECRET: ${{ secrets.DEPLOY_HMAC_SECRET }}
+    steps:
+      - name: Trigger deploy on the phone
+        shell: bash
+        run: |
+          set -eu
+          [ -n "$DEPLOY_HMAC_SECRET" ] || { echo "::error::secret DEPLOY_HMAC_SECRET is not set"; exit 1; }
+          TS=$(date +%s)
+          BODY="{\"sha\":\"$GITHUB_SHA\"}"
+          SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$DEPLOY_HMAC_SECRET" | sed 's/^.* //')
+          CODE=$(curl -sS -m 30 --retry 3 --retry-all-errors -o /tmp/resp.txt -w '%{http_code}' \
+            -X POST "$DEPLOY_URL/deploy" \
+            -H "Content-Type: application/json" \
+            -H "User-Agent: cogniv-deploy/1" \
+            -H "X-Deploy-Timestamp: $TS" \
+            -H "X-Deploy-Signature: sha256=$SIG" \
+            -d "$BODY")
+          echo "POST /deploy -> HTTP $CODE: $(cat /tmp/resp.txt)"
+          [ "$CODE" = 202 ] || { echo "::error::phone did not accept the deploy (HTTP $CODE)"; exit 1; }
+
+      - name: Wait for the phone to finish deploying
+        shell: bash
+        run: |
+          for i in $(seq 1 150); do          # up to ~12 minutes (a dependency rebuild is slow)
+            R=$(curl -sS -m 15 -H "User-Agent: cogniv-deploy/1" "$DEPLOY_URL/status?sha=$GITHUB_SHA" || true)
+            RESULT=$(echo "$R" | jq -r '.result // empty' 2>/dev/null || true)
+            echo "[$i] ${RESULT:-no-response}  $(echo "$R" | jq -r '.detail // empty' 2>/dev/null || true)"
+            case "$RESULT" in
+              success) echo "Deployed ${GITHUB_SHA:0:8} to the phone."; exit 0 ;;
+              failed|rolled_back) echo "::error::deploy $RESULT: $R"; exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "::error::timed out waiting for the phone to report the deploy"; exit 1
+
+      - name: Confirm the public API is healthy
+        run: |
+          curl -fsS -m 20 --retry 5 --retry-delay 5 --retry-all-errors https://api.cogniv.co.in/health
