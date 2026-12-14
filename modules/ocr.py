@@ -18,6 +18,23 @@ from modules.llm import (
 logger = logging.getLogger(__name__)
 
 
+class OcrError(Exception):
+    """The provider call failed. `kind` is 'timeout', 'busy' or 'failed' so callers can tell users what to do."""
+
+    def __init__(self, kind: str):
+        super().__init__(kind)
+        self.kind = kind
+
+
+def _classify(error: Exception) -> str:
+    name = type(error).__name__
+    if isinstance(error, TimeoutError) or "Timeout" in name:
+        return "timeout"
+    if "RateLimit" in name or "Overloaded" in name or getattr(error, "status_code", None) in (429, 503, 529):
+        return "busy"
+    return "failed"
+
+
 async def extract_structured_text(
     image_bytes: bytes,
     mime_type: str,
@@ -58,7 +75,8 @@ async def extract_text(
 ) -> Optional[str]:
     """
     Extract raw text from an image using the specified LLM provider.
-    Returns a string containing the text or None if extraction fails.
+    Returns the text, or None when the model found none (or refused).
+    Raises OcrError when the provider call itself fails.
     """
     default_prompt = (
         "Extract all visible text from this image exactly as it appears. "
@@ -78,7 +96,7 @@ async def extract_text(
             return None
     except Exception as e:
         logger.error(f"Text extraction error with {provider}: {e}", exc_info=True)
-        return None
+        raise OcrError(_classify(e)) from e
 
 
 def _image_part(mime_type: str, data: bytes) -> types.Part:

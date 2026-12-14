@@ -431,7 +431,7 @@ class StreamFailureTest(_ApiTest):
         self.assertEqual(save.await_args.args[3], "partial")
 
     def test_screen_interrupted_marker(self):
-        async def gen(prompt):
+        async def gen(prompt, system_prompt=None):
             raise RuntimeError("boom")
             yield  # pragma: no cover
         self.patch("select_stream", return_value=gen)
@@ -439,9 +439,76 @@ class StreamFailureTest(_ApiTest):
         self.patch("get_session_prompt_context", new=mock.AsyncMock(return_value=_ctx()))
         self.patch("extract_text", new=mock.AsyncMock(return_value="text"))
         r = self.client.post("/analyse-screen", data={"session_id": SESSION},
-                             files={"file": ("s.png", b"img", "image/png")})
+                             files={"file": ("s.png", PNG, "image/png")})
         self.assertTrue(r.text.endswith(main.STREAM_INTERRUPTED_MARKER))
         save.assert_not_awaited()  # nothing streamed, nothing saved
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
+class ScreenAnalysisTest(_ApiTest):
+    """/analyse-screen: image checks, readable OCR failures, personalised answers."""
+
+    def _post(self, content=PNG, content_type="image/png"):
+        return self.client.post("/analyse-screen", data={"session_id": SESSION},
+                                files={"file": ("s.png", content, content_type)})
+
+    def setUp(self):
+        super().setUp()
+        self.patch("get_session_prompt_context", new=mock.AsyncMock(return_value=_ctx()))
+
+    def test_rejects_non_image_even_if_labelled_png(self):
+        extract = self.patch("extract_text", new=mock.AsyncMock(return_value="text"))
+        r = self._post(content=b"<html>not an image</html>")
+        self.assertEqual(r.status_code, 415)
+        extract.assert_not_awaited()
+
+    def test_uses_sniffed_type_not_the_clients_claim(self):
+        extract = self.patch("extract_text", new=mock.AsyncMock(return_value=None))
+        self._post(content_type="application/octet-stream")
+        self.assertEqual(extract.await_args.kwargs["mime_type"], "image/png")
+
+    def test_provider_failures_become_readable_errors(self):
+        from modules.ocr import OcrError
+        for kind, status in (("timeout", 504), ("busy", 503), ("failed", 502)):
+            with self.subTest(kind=kind):
+                self.patch("extract_text", new=mock.AsyncMock(side_effect=OcrError(kind)))
+                r = self._post()
+                self.assertEqual(r.status_code, status)
+                self.assertNotIn("Traceback", r.text)
+
+    def test_blank_screen_is_a_user_error_not_a_server_error(self):
+        self.patch("extract_text", new=mock.AsyncMock(return_value="   "))
+        r = self._post()
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("Couldn't find any text", r.json()["detail"])
+
+    def test_answer_uses_resume_and_job_context(self):
+        seen = {}
+
+        async def gen(prompt, system_prompt=None):
+            seen["prompt"], seen["system"] = prompt, system_prompt
+            yield "ok"
+        self.patch("select_stream", return_value=gen)
+        self.patch("insert_interview_response", new=mock.AsyncMock())
+        self.patch("extract_text", new=mock.AsyncMock(return_value="two sum?"))
+        r = self._post()
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("resume", seen["system"])          # candidate context from the session
+        self.assertIn("Engineer", seen["system"])
+        self.assertIn("read from the candidate's screen", seen["system"])
+        self.assertIn("two sum?", seen["prompt"])
+
+    def test_stream_headers_disable_proxy_buffering(self):
+        async def gen(prompt, system_prompt=None):
+            yield "ok"
+        self.patch("select_stream", return_value=gen)
+        self.patch("insert_interview_response", new=mock.AsyncMock())
+        self.patch("extract_text", new=mock.AsyncMock(return_value="q"))
+        r = self._post()
+        self.assertEqual(r.headers.get("x-accel-buffering"), "no")
+        self.assertEqual(r.headers.get("cache-control"), "no-cache")
 
 
 class AnthropicStreamTest(unittest.TestCase):

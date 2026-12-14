@@ -12,6 +12,7 @@ from slowapi.errors import RateLimitExceeded
 
 import asyncio
 import json
+import time
 
 import httpx
 
@@ -42,7 +43,7 @@ from modules.app_tokens import (
 )
 from modules.account import delete_user_data, export_user_data
 from modules.llm import select_stream
-from modules.ocr import extract_text
+from modules.ocr import OcrError, extract_text
 from modules.resume_text import extract_resume_text, ResumeTextExtractionError
 from modules.interview import (
     get_interview_profiles,
@@ -161,6 +162,8 @@ MAX_SCREEN_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_QUESTION_CHARS = 4000
 
 STREAM_INTERRUPTED_MARKER = "\n\n[Answer interrupted — please try again.]"
+# Keep proxies from buffering a streamed answer until it is complete.
+STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
 async def _db_ping() -> None:
@@ -990,6 +993,70 @@ async def payment_webhook(request: Request):
     return {"ok": True, "credited": credited}
 
 
+def _coach_system_prompt(ctx: dict) -> str:
+    """The interview-coach system prompt, personalised with the session's resume and job."""
+    resume_text = (ctx.get("resume_text") or "").strip()
+    job_title = (ctx.get("job_title") or "").strip()
+    job_description = (ctx.get("job_description") or "").strip()
+
+    # Keep prompts bounded to reduce token blow-ups.
+    if len(resume_text) > 6000:
+        resume_text = resume_text[:6000] + "\n\n[...resume truncated...]"
+    if len(job_description) > 4000:
+        job_description = job_description[:4000] + "\n\n[...job description truncated...]"
+
+    return (
+        "You are an expert interview coach helping a candidate prepare thorough, impressive answers to interview questions.\n\n"
+        "For each question, produce a well-structured answer using markdown formatting:\n"
+        "- Start with a bold **definition or headline** of the core concept.\n"
+        "- Use ## section headers to break the answer into logical parts (e.g. 'What it is', 'How it works', 'Why it's used').\n"
+        "- Use numbered lists for sequential steps or processes.\n"
+        "- Use bullet points with bold lead-ins (e.g. '**Reduces Hallucinations:** ...') for feature/benefit lists.\n"
+        "- Include a concrete analogy or real-world example where it adds clarity.\n"
+        "- Aim for depth: 60-80% of what a strong written explainer would cover — not a one-liner, not an essay.\n\n"
+        "Rules:\n"
+        "- No introductory sentences like 'Great question' or 'Sure, here is...'.\n"
+        "- No closing remarks or summaries.\n"
+        "- Be specific and substantive — avoid vague platitudes.\n"
+        "- Use the candidate's resume and job description below ONLY when they add relevant detail. "
+        "Do not mention or reference that you were given a resume or job description.\n\n"
+        f"Target role title: {job_title or '[not provided]'}\n\n"
+        f"Target role description:\n{job_description or '[not provided]'}\n\n"
+        f"Candidate resume:\n{resume_text or '[not provided]'}\n"
+    )
+
+
+SCREEN_PROMPT_ADDENDUM = (
+    "\n\nThe user message is text read from the candidate's screen during a live interview: "
+    "usually a coding problem, a technical or multiple-choice question, or a case prompt, possibly with UI noise around it. "
+    "Ignore the noise, identify each question or problem, and answer it. "
+    "For coding problems give a short approach, then the code in a fenced block, then its time and space complexity. "
+    "For multiple-choice questions state the correct option first, then one or two lines of reasoning."
+)
+
+_IMAGE_SIGNATURES = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+)
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """The real image type from the file's own bytes — never the client's claim."""
+    for signature, mime in _IMAGE_SIGNATURES:
+        if data.startswith(signature):
+            return mime
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+_OCR_FAILURES = {
+    "timeout": (504, "Reading your screen took too long. Try again."),
+    "busy": (503, "The AI service is busy right now. Try again in a moment."),
+    "failed": (502, "Could not read your screen. Try again."),
+}
+
+
 @app.post("/analyse-screen")
 @limiter.limit("20/minute")
 async def analyse_screen(
@@ -1012,32 +1079,46 @@ async def analyse_screen(
         require_active_session(user_id, session_uuid),
     )
 
+    mime_type = _sniff_image_mime(image_bytes)
+    if not mime_type:
+        raise HTTPException(status_code=415, detail="Unsupported image. Send a PNG, JPEG or WebP screenshot.")
+
     try:
-        mime_type = file.content_type or "image/jpeg"
+        started = time.monotonic()
+        logger.info("[/analyse_screen] Extracting text using %s (%d KB)", provider, len(image_bytes) // 1024)
+        try:
+            extracted_text = await extract_text(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                provider=provider,
+            )
+        except OcrError as e:
+            status, message = _OCR_FAILURES.get(e.kind, _OCR_FAILURES["failed"])
+            logger.warning("[/analyse_screen] OCR %s after %.1fs", e.kind, time.monotonic() - started)
+            raise HTTPException(status_code=status, detail=message)
 
-        logger.info(f"[/analyse_screen] Extracting text using {provider}")
-        extracted_text = await extract_text(
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-            provider=provider,
-        )
+        ocr_seconds = time.monotonic() - started
+        if not extracted_text or not extracted_text.strip():
+            raise HTTPException(
+                status_code=422,
+                detail="Couldn't find any text on your screen. Make sure the question is visible and try again.",
+            )
 
-        if not extracted_text:
-            raise HTTPException(status_code=500, detail="Failed to extract text from the image")
-
-        logger.info("[/analyse_screen] Text extracted, streaming LLM answers")
-        prompt = (
-            "Here is the text extracted from an image:\n\n"
-            f"```text\n{extracted_text}\n```\n\n"
-            "Please carefully review this text, identify any questions or problems present in it, and provide step-by-step answers or solutions to those questions."
-        )
+        logger.info("[/analyse_screen] Text extracted in %.1fs, streaming answer", ocr_seconds)
+        system_prompt = _coach_system_prompt(_ctx) + SCREEN_PROMPT_ADDENDUM
+        prompt = f"Text extracted from the screen:\n\n```text\n{extracted_text}\n```"
 
         async def generate_and_save():
             full_response = ""
             yield json.dumps({"extracted_text": extracted_text}, ensure_ascii=False) + "\n"
-            generator_func = select_stream(provider)(prompt)
+            generator_func = select_stream(provider)(prompt, system_prompt=system_prompt)
             try:
                 async for chunk in generator_func:
+                    if not full_response:
+                        logger.info(
+                            "[/analyse_screen] First answer token %.1fs after OCR finished (total %.1fs)",
+                            time.monotonic() - started - ocr_seconds, time.monotonic() - started,
+                        )
                     full_response += chunk
                     yield chunk
             except Exception as e:
@@ -1055,7 +1136,7 @@ async def analyse_screen(
                         )
                     )
 
-        return StreamingResponse(generate_and_save(), media_type="text/event-stream")
+        return StreamingResponse(generate_and_save(), media_type="text/event-stream", headers=STREAM_HEADERS)
 
     except HTTPException:
         raise
@@ -1078,35 +1159,7 @@ async def ai_answer(
         # Checks ownership too — the lookup filters by user_id.
         ctx = await require_active_session(user_id, session_uuid)
 
-        resume_text = (ctx.get("resume_text") or "").strip()
-        job_title = (ctx.get("job_title") or "").strip()
-        job_description = (ctx.get("job_description") or "").strip()
-
-        # Keep prompts bounded to reduce token blow-ups.
-        if len(resume_text) > 6000:
-            resume_text = resume_text[:6000] + "\n\n[...resume truncated...]"
-        if len(job_description) > 4000:
-            job_description = job_description[:4000] + "\n\n[...job description truncated...]"
-
-        system_prompt = (
-            "You are an expert interview coach helping a candidate prepare thorough, impressive answers to interview questions.\n\n"
-            "For each question, produce a well-structured answer using markdown formatting:\n"
-            "- Start with a bold **definition or headline** of the core concept.\n"
-            "- Use ## section headers to break the answer into logical parts (e.g. 'What it is', 'How it works', 'Why it's used').\n"
-            "- Use numbered lists for sequential steps or processes.\n"
-            "- Use bullet points with bold lead-ins (e.g. '**Reduces Hallucinations:** ...') for feature/benefit lists.\n"
-            "- Include a concrete analogy or real-world example where it adds clarity.\n"
-            "- Aim for depth: 60-80% of what a strong written explainer would cover — not a one-liner, not an essay.\n\n"
-            "Rules:\n"
-            "- No introductory sentences like 'Great question' or 'Sure, here is...'.\n"
-            "- No closing remarks or summaries.\n"
-            "- Be specific and substantive — avoid vague platitudes.\n"
-            "- Use the candidate's resume and job description below ONLY when they add relevant detail. "
-            "Do not mention or reference that you were given a resume or job description.\n\n"
-            f"Target role title: {job_title or '[not provided]'}\n\n"
-            f"Target role description:\n{job_description or '[not provided]'}\n\n"
-            f"Candidate resume:\n{resume_text or '[not provided]'}\n"
-        )
+        system_prompt = _coach_system_prompt(ctx)
 
         async def generate_and_save():
             full_response = ""
@@ -1130,7 +1183,7 @@ async def ai_answer(
                         )
                     )
 
-        return StreamingResponse(generate_and_save(), media_type="text/event-stream")
+        return StreamingResponse(generate_and_save(), media_type="text/event-stream", headers=STREAM_HEADERS)
     except HTTPException:
         raise
     except Exception as e:
