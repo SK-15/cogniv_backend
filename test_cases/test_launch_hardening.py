@@ -136,6 +136,7 @@ class _ApiTest(unittest.TestCase):
         self.client = TestClient(main.app)
         self.patches = []
         self.history = self.patch("get_recent_responses", new=mock.AsyncMock(return_value=[]))
+        self.is_admin = self.patch("_is_admin", new=mock.AsyncMock(return_value=False))
 
     def tearDown(self):
         main.app.dependency_overrides.clear()
@@ -295,6 +296,30 @@ class StartSessionTest(_ApiTest):
         self.assertEqual(r.status_code, 402)
         self.assertEqual(r.json()["detail"]["error"], "quota_exceeded")
         self.create.assert_not_awaited()
+
+    def test_admin_starts_without_spending_credits(self):
+        self._setup(credit=False)
+        self.is_admin.return_value = True
+        r = self.client.post("/interview/session", json=self.body)
+        self.assertEqual(r.status_code, 200)
+        self.consume.assert_not_awaited()
+        self.create.assert_awaited_once()
+
+    def test_admin_bad_profile_does_not_refund(self):
+        self._setup(created=False)
+        self.is_admin.return_value = True
+        r = self.client.post("/interview/session", json=self.body)
+        self.assertEqual(r.status_code, 404)
+        self.refund.assert_not_awaited()
+
+    def test_subscription_status_flags_admin_unlimited(self):
+        self.patch("get_subscription", new=mock.AsyncMock(return_value=None))
+        self.patch("get_free_usage", new=mock.AsyncMock(return_value={"sessions_used": 5}))
+        self.assertEqual(self.client.get("/subscription/status").json()["unlimited"], False)
+        self.is_admin.return_value = True
+        body = self.client.get("/subscription/status").json()
+        self.assertTrue(body["unlimited"])
+        self.assertEqual(body["sessions_remaining"], main.UNLIMITED_SESSIONS_REMAINING)
 
     def test_double_submit_reuses_without_charge(self):
         open_session = self._open(30)

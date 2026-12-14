@@ -164,6 +164,8 @@ ALLOWED_RESUME_SUFFIXES = {".pdf", ".docx"}
 MAX_RESUME_BYTES = 5 * 1024 * 1024
 MAX_SCREEN_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_QUESTION_CHARS = 4000
+# Shown to clients for admin accounts, whose sessions are not metered.
+UNLIMITED_SESSIONS_REMAINING = 999999
 
 STREAM_INTERRUPTED_MARKER = "\n\n[Answer interrupted — please try again.]"
 # Keep proxies from buffering a streamed answer until it is complete.
@@ -227,6 +229,10 @@ async def require_user_id(authorization: str = Header(None)) -> str:
     if not user_res.user:
         raise HTTPException(status_code=401, detail="Invalid session")
     return user_res.user.id
+
+
+async def _is_admin(user_id: str) -> bool:
+    return ((await get_user_role(user_id)) or "").lower() == "admin"
 
 
 async def require_admin(user_id: str = Depends(require_user_id)) -> str:
@@ -802,7 +808,9 @@ async def start_interview_session(
         else:
             await end_interview_session(user_id, str(open_session["id"]), limit)
 
-    if not await consume_session_credit(user_id):
+    # Admins start sessions without spending credits (and so never get a refund either).
+    is_admin = await _is_admin(user_id)
+    if not is_admin and not await consume_session_credit(user_id):
         raise HTTPException(
             status_code=402,
             detail={
@@ -819,7 +827,8 @@ async def start_interview_session(
         body.job_description,
     )
     if not session_id:
-        await refund_session_credit(user_id)
+        if not is_admin:
+            await refund_session_credit(user_id)
         raise HTTPException(status_code=404, detail="Profile not found")
 
     return {"session_id": str(session_id)}
@@ -848,7 +857,11 @@ async def subscription_status(user_id: str = Depends(require_user_id)):
     total_limit = FREE_SESSION_LIMIT + sessions_purchased
     sessions_remaining = max(0, total_limit - sessions_used)
     period_end = sub["current_period_end"] if sub else None
+    unlimited = await _is_admin(user_id)
+    if unlimited:
+        sessions_remaining = UNLIMITED_SESSIONS_REMAINING
     return {
+        "unlimited": unlimited,
         "sessions_used": sessions_used,
         "sessions_purchased": sessions_purchased,
         "sessions_remaining": sessions_remaining,
