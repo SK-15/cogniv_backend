@@ -1,9 +1,10 @@
 # Cogniv API Documentation
 
-This API provides authentication via Supabase and streaming chat responses from OpenAI and Gemini.
+This API provides authentication (Neon Auth), interview sessions and billing, and streaming AI answers (Gemini).
 
 ## Base URL
-- **Production**: `https://chatbot-apis-deo7.onrender.com`
+- **Production**: `https://api.cogniv.co.in` (behind Cloudflare)
+- **Legacy**: `https://chatbot-apis-deo7.onrender.com` — the old Render URL; it still responds, but clients should use `api.cogniv.co.in`
 - **Local**: `http://localhost:8000`
 
 ## Security
@@ -12,7 +13,7 @@ This API provides authentication via Supabase and streaming chat responses from 
 Only `https://cogniv.co.in` is allowed by default. Configurable via `CORS_ORIGINS` env var (comma-separated for multiple origins, e.g. local dev).
 
 ### Rate Limiting
-Applied per client IP address, taken from Cloudflare's `CF-Connecting-IP` header (Render passes client-sent `X-Forwarded-For` through unfiltered, so it is not trusted). Returns `429 Too Many Requests` on breach.
+Applied per client IP address, taken from Cloudflare's `CF-Connecting-IP` header (client-sent `X-Forwarded-For` is passed through unfiltered by the origin, so it is not trusted). Returns `429 Too Many Requests` on breach.
 
 | Endpoint | Limit |
 |----------|-------|
@@ -1059,7 +1060,7 @@ Records a marketing-site event — a page visit or a download button click — t
 ---
 
 ### 34. Health Check
-Liveness probe for Render / uptime monitors. Runs `SELECT 1` against the database with a short timeout (~3 s).
+Liveness probe for uptime monitors. Runs `SELECT 1` against the database with a short timeout (~3 s).
 
 *   **URL**: `/health`
 *   **Method**: `GET`
