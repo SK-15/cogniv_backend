@@ -1,0 +1,20 @@
+{"q": "Tell me about yourself", "type": "intro"}
+{"q": "Tell me about a time you disagreed with a teammate", "type": "behavioral", "expect_resume": true}
+{"q": "Describe a time you missed a deadline and what you did", "type": "behavioral"}
+{"q": "Tell me about a project you're proud of", "type": "behavioral", "expect_resume": true}
+{"q": "Why do you want this role?", "type": "intro"}
+{"q": "What is the difference between a process and a thread?", "type": "conceptual"}
+{"q": "Explain database indexing and when it hurts performance", "type": "conceptual"}
+{"q": "What's the CAP theorem?", "type": "conceptual"}
+{"q": "How does Kafka guarantee ordering?", "type": "conceptual", "expect_resume": true}
+{"q": "Design a rate limiter for a public API", "type": "system_design"}
+{"q": "Design a URL shortener", "type": "system_design"}
+{"q": "Given an array of integers, return indices of the two numbers that add up to a target", "type": "coding", "expect_code": true}
+{"q": "Write a function to detect a cycle in a linked list and state its complexity", "type": "coding", "expect_code": true}
+{"q": "What would you do if production latency suddenly doubled?", "type": "situational"}
+{"q": "How would you prioritise a backlog with conflicting stakeholder requests?", "type": "situational"}
+{"q": "uh so like what's your experience with um postgres and how you tune it", "type": "conceptual", "expect_resume": true}
+{"q": "can you go deeper on that", "type": "general"}
+{"q": "Which is correct? A. TCP is connectionless B. UDP guarantees delivery C. TCP is connection-oriented D. UDP is ordered", "type": "mcq"}
+{"q": "Tell me about a time you led a team through a hard migration", "type": "behavioral", "expect_resume": true}
+{"q": "What are your weaknesses?", "type": "intro"}

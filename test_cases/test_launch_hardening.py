@@ -135,6 +135,7 @@ class _ApiTest(unittest.TestCase):
         main.limiter.reset()  # rate-limit counters are per process; isolate tests
         self.client = TestClient(main.app)
         self.patches = []
+        self.history = self.patch("get_recent_responses", new=mock.AsyncMock(return_value=[]))
 
     def tearDown(self):
         main.app.dependency_overrides.clear()
@@ -215,7 +216,7 @@ class ProviderKeyEndpointsTest(_ApiTest):
 
 class SessionEnforcementTest(_ApiTest):
     def _stream(self):
-        async def gen(question, system_prompt=None):
+        async def gen(question, system_prompt=None, **kw):
             yield "answer"
         self.patch("select_stream", return_value=gen)
         self.patch("insert_interview_response", new=mock.AsyncMock())

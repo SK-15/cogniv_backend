@@ -1,0 +1,137 @@
+Asha Rao
+Senior Backend Engineer
+
+EXPERIENCE
+Acme Pay - Backend Lead (2021-2024)
+- Led migration of a payments ledger to Postgres, cutting p99 latency 40%
+- Resolved a conflict between product and infra over a launch deadline by proposing a phased rollout
+
+Globex - Engineer (2018-2021)
+- Built Kafka consumers for fraud detection in Go
+- Mentored 3 junior engineers
+
+EDUCATION
+B.Tech Computer Science, 2018
+
+SKILLS
+Python, Go, Postgres, Kafka, AWS, Docker
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.
+
+Hobbies: chess, hiking, photography, cooking, travel.

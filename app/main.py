@@ -43,17 +43,21 @@ from modules.app_tokens import (
 )
 from modules.account import delete_user_data, export_user_data
 from modules.llm import select_stream
+from modules.coaching import build_history, build_system_prompt
 from modules.ocr import OcrError, extract_text
 from modules.resume_text import extract_resume_text, ResumeTextExtractionError
 from modules.interview import (
     get_interview_profiles,
     list_interview_sessions,
+    get_interview_session_detail,
     save_interview_profile,
     create_interview_session,
     get_open_interview_session,
     close_expired_session,
     insert_interview_response,
     get_session_prompt_context,
+    get_recent_responses,
+    set_response_feedback,
 )
 from modules.launch_signup import insert_launch_signup
 from modules.analytics import (
@@ -342,7 +346,7 @@ class AIAnswerRequest(BaseModel):
     question: Optional[str] = Field(None, max_length=MAX_QUESTION_CHARS)
     query: Optional[str] = Field(None, max_length=MAX_QUESTION_CHARS)
     text: Optional[str] = Field(None, max_length=MAX_QUESTION_CHARS)
-    provider: str = "openai"  # "openai" or "gemini"
+    provider: str = "gemini"  # only Gemini is enabled; other values are routed to it
 
     def get_question(self) -> str:
         q = self.question or self.query or self.text
@@ -748,6 +752,26 @@ async def list_past_interview_sessions(
     return {"sessions": sessions, "limit": limit, "offset": offset}
 
 
+@app.get("/interview/session/{session_id}")
+async def get_past_interview_session(
+    session_id: str,
+    user_id: str = Depends(require_user_id),
+):
+    """
+    One of the user's sessions with every question and answer from it, oldest first.
+    404 for an unknown id and for someone else's session alike.
+    """
+    session_uuid = _parse_session_id(session_id)
+    try:
+        detail = await get_interview_session_detail(user_id, session_uuid)
+    except Exception:
+        logger.exception("[GET /interview/session/%s] lookup failed", session_id)
+        raise HTTPException(status_code=500, detail="Could not load this session. Try again.")
+    if not detail:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return detail
+
+
 @app.post("/interview/session")
 async def start_interview_session(
     body: InterviewSessionRequest,
@@ -993,37 +1017,14 @@ async def payment_webhook(request: Request):
     return {"ok": True, "credited": credited}
 
 
-def _coach_system_prompt(ctx: dict) -> str:
-    """The interview-coach system prompt, personalised with the session's resume and job."""
-    resume_text = (ctx.get("resume_text") or "").strip()
-    job_title = (ctx.get("job_title") or "").strip()
-    job_description = (ctx.get("job_description") or "").strip()
-
-    # Keep prompts bounded to reduce token blow-ups.
-    if len(resume_text) > 6000:
-        resume_text = resume_text[:6000] + "\n\n[...resume truncated...]"
-    if len(job_description) > 4000:
-        job_description = job_description[:4000] + "\n\n[...job description truncated...]"
-
-    return (
-        "You are an expert interview coach helping a candidate prepare thorough, impressive answers to interview questions.\n\n"
-        "For each question, produce a well-structured answer using markdown formatting:\n"
-        "- Start with a bold **definition or headline** of the core concept.\n"
-        "- Use ## section headers to break the answer into logical parts (e.g. 'What it is', 'How it works', 'Why it's used').\n"
-        "- Use numbered lists for sequential steps or processes.\n"
-        "- Use bullet points with bold lead-ins (e.g. '**Reduces Hallucinations:** ...') for feature/benefit lists.\n"
-        "- Include a concrete analogy or real-world example where it adds clarity.\n"
-        "- Aim for depth: 60-80% of what a strong written explainer would cover — not a one-liner, not an essay.\n\n"
-        "Rules:\n"
-        "- No introductory sentences like 'Great question' or 'Sure, here is...'.\n"
-        "- No closing remarks or summaries.\n"
-        "- Be specific and substantive — avoid vague platitudes.\n"
-        "- Use the candidate's resume and job description below ONLY when they add relevant detail. "
-        "Do not mention or reference that you were given a resume or job description.\n\n"
-        f"Target role title: {job_title or '[not provided]'}\n\n"
-        f"Target role description:\n{job_description or '[not provided]'}\n\n"
-        f"Candidate resume:\n{resume_text or '[not provided]'}\n"
-    )
+def _llm_kwargs(history: list, image: tuple[bytes, str] | None = None) -> dict:
+    """Optional stream arguments, passed only when set."""
+    kwargs: dict = {}
+    if history:
+        kwargs["history"] = history
+    if image:
+        kwargs["image"] = image
+    return kwargs
 
 
 SCREEN_PROMPT_ADDENDUM = (
@@ -1063,7 +1064,7 @@ async def analyse_screen(
     request: Request,
     file: UploadFile = File(...),
     session_id: str = Form(...),
-    provider: str = Query("openai"),
+    provider: str = Query("gemini"),
     user_id: str = Depends(require_user_id),
 ):
     """
@@ -1074,9 +1075,10 @@ async def analyse_screen(
     session_uuid = _parse_session_id(session_id)
 
     # Read the upload and check the session concurrently — they're independent.
-    image_bytes, _ctx = await asyncio.gather(
+    image_bytes, _ctx, _rows = await asyncio.gather(
         _read_upload_limited(file, MAX_SCREEN_IMAGE_BYTES, "Image"),
         require_active_session(user_id, session_uuid),
+        get_recent_responses(user_id, session_uuid),
     )
 
     mime_type = _sniff_image_mime(image_bytes)
@@ -1105,13 +1107,21 @@ async def analyse_screen(
             )
 
         logger.info("[/analyse_screen] Text extracted in %.1fs, streaming answer", ocr_seconds)
-        system_prompt = _coach_system_prompt(_ctx) + SCREEN_PROMPT_ADDENDUM
-        prompt = f"Text extracted from the screen:\n\n```text\n{extracted_text}\n```"
+        history, earlier = build_history(_rows)
+        system_prompt = build_system_prompt(
+            _ctx, extracted_text, earlier_questions=earlier, addendum=SCREEN_PROMPT_ADDENDUM
+        )
+        prompt = (
+            "Text extracted from the screen (OCR may contain errors; the screenshot is attached "
+            "so you can check symbols, indentation and options against it):\n\n"
+            f"```text\n{extracted_text}\n```"
+        )
+        llm_kwargs = _llm_kwargs(history, image=(image_bytes, mime_type))
 
         async def generate_and_save():
             full_response = ""
             yield json.dumps({"extracted_text": extracted_text}, ensure_ascii=False) + "\n"
-            generator_func = select_stream(provider)(prompt, system_prompt=system_prompt)
+            generator_func = select_stream(provider)(prompt, system_prompt=system_prompt, **llm_kwargs)
             try:
                 async for chunk in generator_func:
                     if not full_response:
@@ -1157,13 +1167,18 @@ async def ai_answer(
 
         question = body.get_question()
         # Checks ownership too — the lookup filters by user_id.
-        ctx = await require_active_session(user_id, session_uuid)
+        ctx, rows = await asyncio.gather(
+            require_active_session(user_id, session_uuid),
+            get_recent_responses(user_id, session_uuid),
+        )
 
-        system_prompt = _coach_system_prompt(ctx)
+        history, earlier = build_history(rows)
+        system_prompt = build_system_prompt(ctx, question, earlier_questions=earlier)
+        llm_kwargs = _llm_kwargs(history)
 
         async def generate_and_save():
             full_response = ""
-            generator_func = select_stream(body.provider)(question, system_prompt=system_prompt)
+            generator_func = select_stream(body.provider)(question, system_prompt=system_prompt, **llm_kwargs)
             try:
                 async for chunk in generator_func:
                     full_response += chunk
@@ -1189,6 +1204,36 @@ async def ai_answer(
     except Exception as e:
         logger.error(f"AI Answer endpoint error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Could not generate an answer. Try again.")
+
+class AnswerFeedbackRequest(BaseModel):
+    response_id: str
+    rating: int = Field(..., description="1 = helpful, -1 = not helpful")
+    note: Optional[str] = Field(None, max_length=1000)
+
+
+@app.post("/ai-answer/feedback")
+@limiter.limit("60/minute")
+async def ai_answer_feedback(
+    request: Request,
+    body: AnswerFeedbackRequest,
+    user_id: str = Depends(require_user_id),
+):
+    """Thumbs up/down on one of the caller's own answers (ids come from the session history)."""
+    if body.rating not in (1, -1):
+        raise HTTPException(status_code=422, detail="rating must be 1 or -1")
+    try:
+        response_id = UUID(body.response_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid response_id")
+    try:
+        ok = await set_response_feedback(user_id, response_id, body.rating, body.note)
+    except Exception as e:
+        logger.error(f"[/ai-answer/feedback] {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Could not save feedback. Try again.")
+    if not ok:
+        raise HTTPException(status_code=404, detail="Answer not found")
+    return {"ok": True}
+
 
 if __name__ == "__main__":
     import uvicorn
