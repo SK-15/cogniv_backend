@@ -7,7 +7,9 @@ set -eu
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEPLOY="${DEPLOY:-$HOME/cogniv_deploy}"
 mkdir -p "$DEPLOY"
-command -v pkg >/dev/null 2>&1 && pkg install -y util-linux curl git openssh python >/dev/null
+# Only touch the package manager if something is actually missing (pkg can block on prompts).
+missing=0; for c in flock curl git python; do command -v "$c" >/dev/null 2>&1 || missing=1; done
+if [ "$missing" = 1 ] && command -v pkg >/dev/null 2>&1; then pkg install -y util-linux curl git openssh python; fi
 for f in deploy.sh hook_server.py; do
   cp "$SRC/$f" "$DEPLOY/$f.new" && chmod 700 "$DEPLOY/$f.new" && mv "$DEPLOY/$f.new" "$DEPLOY/$f"
 done
