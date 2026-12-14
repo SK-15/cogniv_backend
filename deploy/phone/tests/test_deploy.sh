@@ -121,6 +121,19 @@ check "refuses" '[ $rc != 0 ] && [ "$(head_of)" = "$PRE" ]'
 check "hand edit preserved" 'grep -q "hand edit" "$APP/code.txt"'
 git -C "$APP" checkout -q -- code.txt
 
+echo "10. updated deploy tooling in the repo is synced to the runtime dir after a deploy"
+mkdir -p "$T/dev/deploy/phone"
+echo "# new hook" > "$T/dev/deploy/phone/hook_server.py"; echo "# new deploy" > "$T/dev/deploy/phone/deploy.sh"
+( cd "$T/dev" && git rm -q --ignore-unmatch BAD_IMPORT UNHEALTHY && git add -A && git commit -qm "tooling" && git push -q origin master )   # marker files can linger from the force-push in test 7
+echo "stale" > "$DEPLOY/hook_server.py"; echo "stale" > "$DEPLOY/deploy.sh"
+"$DEPLOY_SH"; rc=$?
+check "deploy succeeded" "[ $rc = 0 ]"
+check "hook_server.py synced" 'grep -q "new hook" "$DEPLOY/hook_server.py"'
+check "deploy.sh synced"      'grep -q "new deploy" "$DEPLOY/deploy.sh"'
+check "no leftover .new files" '[ -z "$(ls $DEPLOY/*.new 2>/dev/null)" ]'
+git -C "$APP" checkout -q -- . 2>/dev/null
+cp "$HERE/deploy.sh" "$DEPLOY/deploy.sh"; cp "$HERE/hook_server.py" "$DEPLOY/hook_server.py"   # restore real ones for the next section
+
 # ---------- hook_server.py ------------------------------------------------------------
 echo "9. webhook: signature, replay, input validation, status"
 mkdir -p "$T/hook"
@@ -150,6 +163,7 @@ check "replayed request -> 409" '[ "$(post $NOW "$SIG" "$BODY")" = 409 ]'
 check "GET /status rejects a bad sha" '[ "$(curl -s -o /dev/null -w %{http_code} "$URL/status?sha=nope")" = 400 ]'
 check "status success when deployed head contains the sha" \
   'curl -s "$URL/status?sha=$SHA" | grep -q "\"result\": \"success\""'
+push "not deployed yet" code.txt undeployed; git -C "$APP" fetch -q origin
 TGT=$(git -C "$ORIGIN" rev-parse master)      # a newer commit that is NOT deployed
 echo "{\"state\":\"deploying\",\"head\":\"$SHA\",\"target\":\"$TGT\",\"detail\":\"restarting\"}" > "$T/hook/state.json"
 check "status deploying for the commit being deployed" 'curl -s "$URL/status?sha=$TGT" | grep -q "\"result\": \"deploying\""'

@@ -20,7 +20,7 @@ APP="${APP:-$HOME/cogniv_backend}"
 DEPLOY="${DEPLOY:-$HOME/cogniv_deploy}"
 BRANCH="${BRANCH:-master}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8080/health}"
-HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-90}"
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-150}"   # a cold start after a dependency change can be slow on a phone
 SMOKE_CMD="${SMOKE_CMD:-$APP/.venv/bin/python -c 'import app.main'}"
 RESTART_CMD="${RESTART_CMD:-restart_api}"
 INSTALL_CMD="${INSTALL_CMD:-install_deps}"
@@ -78,6 +78,24 @@ wait_healthy() {
     sleep 2; waited=$((waited + 2))
   done
   return 1
+}
+
+# Keep the runtime copies in $DEPLOY in step with the repo. They live outside the git tree so
+# a deploy never rewrites the script that is executing; we write a NEW file and rename it
+# (the running bash keeps its old inode). A changed hook_server.py is picked up when its
+# supervisor loop restarts it, which we trigger last.
+sync_tooling() {
+  local f hook_changed=0
+  for f in deploy.sh hook_server.py; do
+    if [ -f "$APP/deploy/phone/$f" ] && ! cmp -s "$APP/deploy/phone/$f" "$DEPLOY/$f"; then
+      cp "$APP/deploy/phone/$f" "$DEPLOY/$f.new" && chmod 700 "$DEPLOY/$f.new" && mv "$DEPLOY/$f.new" "$DEPLOY/$f" \
+        && log "updated deploy tooling: $f"
+      [ "$f" = hook_server.py ] && hook_changed=1
+    fi
+  done
+  if [ "$hook_changed" = 1 ] && [ -f "$DEPLOY/hook.pid" ]; then
+    pkill -TERM -P "$(cat "$DEPLOY/hook.pid")" -f hook_server.py 2>/dev/null || true
+  fi
 }
 
 # ---- serialise ---------------------------------------------------------------
@@ -156,4 +174,5 @@ wait_healthy || rollback "/health not OK within ${HEALTH_TIMEOUT}s after restart
 rm -f "$FAILED_SHA"
 write_state idle "$NEW" "$NEW" "deployed"
 log "OK now at ${NEW:0:8}"
+sync_tooling
 exit 0
