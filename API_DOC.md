@@ -441,15 +441,55 @@ Return previous `interview_sessions` for the authenticated user, **newest first*
               "ended_at": "timestamp or null",
               "job_title": "Senior Backend Engineer",
               "job_description": "Job description text...",
-              "profile_name": "Primary"
+              "duration_seconds": 1200,
+              "profile_name": "Primary",
+              "answer_count": 4
             }
           ],
           "limit": 50,
           "offset": 0
         }
         ```
+        `duration_seconds` is `null` until the session ends; `answer_count` is how many questions were answered in it.
 *   **Error Response**:
     *   **Code**: 401 Unauthorized
+
+### 14a. Get a Past Interview Session
+One of the user's sessions with every question and answer from it, **oldest first**.
+
+*   **URL**: `/interview/session/{session_id}`
+*   **Method**: `GET`
+*   **Headers**:
+    *   `Authorization: Bearer <access_token>`
+*   **Success Response**:
+    *   **Code**: 200 OK
+    *   **Content**:
+        ```json
+        {
+          "id": "session-uuid",
+          "profile_id": "profile-uuid",
+          "profile_name": "Primary",
+          "started_at": "timestamp",
+          "ended_at": "timestamp or null",
+          "job_title": "Senior Backend Engineer",
+          "job_description": "Job description text...",
+          "duration_seconds": 1200,
+          "responses": [
+            {
+              "id": 1,
+              "query": "What is a mutex?",
+              "response": "markdown answer...",
+              "query_type": "transcript",
+              "created_at": "timestamp"
+            }
+          ]
+        }
+        ```
+        `query_type` is `transcript` (a spoken question) or `screen` (text read from a screenshot; `query` is that text).
+*   **Error Response**:
+    *   **Code**: 401 Unauthorized
+    *   **Code**: 404 Not Found — unknown id, or a session that belongs to someone else
+    *   **Code**: 422 Unprocessable Entity — `session_id` is not a UUID
 
 ### 15. List Interview Profiles
 Get all interview profiles for the authenticated user.
@@ -543,6 +583,9 @@ Extract raw text from an uploaded image, then **stream** an LLM answer for any q
 *   **Error Response**:
     *   **Code**: 401 Unauthorized
     *   **Code**: 404 Not Found (session not found or not owned)
+    *   **Code**: 415 Unsupported Media Type — the file is not a PNG, JPEG or WebP image (detected from its bytes, not its `Content-Type`)
+    *   **Code**: 422 Unprocessable Entity — no readable text was found in the image
+    *   **Code**: 502 / 503 / 504 — the text-reading provider failed, was busy, or timed out
     *   **Code**: 410 Gone — the session has ended, or ran past its length cap (it is closed at the cap):
         ```json
         { "detail": { "error": "session_ended", "message": "This session has ended. Start a new session to continue." } }
@@ -555,7 +598,7 @@ Extract raw text from an uploaded image, then **stream** an LLM answer for any q
 ### 18. AI Answer (Streaming)
 Answer a question using OpenAI or Gemini with a **streaming** response (same as `/chat`). Persists `query` (question), `response` (full answer after the stream completes), and `query_type` = `transcript` on `interview_responses` for the given session.
 
-**Response style:** Answers are formatted as bullet points with no preamble or fluff. Resume and job description context from the session is used when relevant.
+**Response style:** Short, speakable answers (direct answer first, then a few bullets; ~120–200 words unless code/design is needed), shaped by question type (intro, behavioral/STAR, system design, coding, MCQ, situational, concept). The session's job description and the resume excerpts most relevant to the question are used; nothing is invented that is not in the resume. The last few Q/A turns of the session are sent as conversation context, so follow-ups such as "go deeper" work.
 
 *   **URL**: `/ai-answer`
 *   **Method**: `POST`
@@ -588,6 +631,16 @@ Answer a question using OpenAI or Gemini with a **streaming** response (same as 
     *   **Code**: 422 Unprocessable Entity (invalid `session_id`, missing question field, or question over 4000 characters)
     *   **Code**: 429 Too Many Requests
     *   **Code**: 500 Internal Server Error (generic message; details are logged)
+
+### 18b. Answer Feedback
+Thumbs up/down on one of the caller's own answers. `response_id` is the `id` of an entry in `responses` from `GET /interview/session/{id}`. Used to tune prompts and grow `evals/coach_questions.jsonl`. Requires migration `migrations/add_response_feedback.sql`.
+
+*   **URL**: `/ai-answer/feedback`
+*   **Method**: `POST`
+*   **Request Body**: `{ "response_id": "uuid", "rating": 1, "note": "optional, max 1000 chars" }` — `rating` is `1` (helpful) or `-1` (not helpful).
+*   **Rate limit**: 60 requests/minute per IP
+*   **Success Response**: `200` `{ "ok": true }`
+*   **Errors**: 404 (answer not found or not owned), 422 (bad `rating`/`response_id`), 429
 
 ### 19. Deepgram Transcription Token
 Short-lived Deepgram token for streaming transcription straight to Deepgram. The account API key never leaves the server (the old `GET /deepgram/api_key` and `GET /gemini/api_key` endpoints are removed). The token only has to be valid when the WebSocket opens (60 s TTL); the stream keeps running after it expires. Requires an active interview session.
@@ -927,7 +980,7 @@ Records a marketing-site event — a page visit or a download button click — t
 ---
 
 ### 33. Admin — Dashboard Stats
-**Admin-only.** Everything behind the admin dashboard at `/admin` on the website: acquisition funnel, daily trend, revenue and traffic. Read-only.
+**Admin-only.** Everything behind the admin dashboard at `/admin` on the website: acquisition funnel, daily trend, revenue, traffic and desktop-app session detail. Read-only.
 
 *   **URL**: `/admin/stats`
 *   **Method**: `GET`
@@ -964,7 +1017,28 @@ Records a marketing-site event — a page visit or a download button click — t
             "campaigns": [ { "utm_source": "google", "utm_medium": "cpc", "utm_campaign": "launch", "views": 4 } ],
             "countries": [ { "country": "India", "visitors": 58 } ]
           },
-          "app_events": [ { "event": "session_start", "n": 12, "installs": 3 } ]
+          "app_events": [ { "event": "session_start", "n": 12, "installs": 3 } ],
+          "app": {
+            "users": {
+              "active_window": 13, "active_7d": 4, "active_total": 53,
+              "repeat_window": 6, "sessions_per_active_user": 1.5, "share_of_signups": 50.5
+            },
+            "sessions": {
+              "window": 19, "ended_window": 1, "open_window": 18,
+              "stale_open": 158, "completion_rate": 5.3
+            },
+            "duration": {
+              "sample": 1, "avg_seconds": 40, "median_seconds": 40,
+              "p90_seconds": 40, "total_hours": 0.0
+            },
+            "duration_buckets": [ { "bucket": "<1 min", "sessions": 1 }, { "bucket": "1-5 min", "sessions": 0 } ],
+            "ended_reasons": [ { "reason": "time_limit", "sessions": 3 } ],
+            "by_tier":       [ { "plan_tier": "free", "sessions": 9 } ],
+            "versions":      [ { "app_version": "1.4.0", "installs": 3 } ],
+            "installs": { "installs": 3, "launches": 11 },
+            "top_users": [ { "email": "someone@example.com", "sessions": 2, "last_session": "2026-10-09T04:35:08+00:00" } ],
+            "top_roles": [ { "job_title": "Data Analyst", "sessions": 2 } ]
+          }
         }
         ```
 *   **Notes**:
@@ -972,6 +1046,10 @@ Records a marketing-site event — a page visit or a download button click — t
     *   `totals.users`, `totals.sessions` and the whole `revenue` block are all-time. Everything else is scoped to `days`.
     *   Website figures only exist from `tracking_started_on` onward; earlier traffic was never recorded. `app_events` stays empty until a desktop build carrying analytics is released.
     *   Amounts are **paise** (`309700` = ₹3,097).
+    *   **`app` splits by data source.** `users`, `sessions`, `duration`, `duration_buckets`, `top_users` and `top_roles` are derived from `interview_sessions`, so they are populated whatever build a user runs. `ended_reasons`, `by_tier`, `versions` and `installs` come from app events and stay empty until a build carrying analytics ships.
+    *   A session only gets a length once it ends, so `duration` and `duration_buckets` count **ended** sessions in the window — `duration.sample` is that count. Length is the app-reported `duration_seconds`, falling back to `ended_at - started_at`.
+    *   `sessions.stale_open` is all-time: sessions still open after 24 hours, which is what the pre-fix desktop build left behind. `app.sessions.window` equals `totals.sessions_window`.
+    *   `duration_buckets` always returns all six buckets in order, including empty ones.
 *   **Error Responses**:
     *   **Code**: 403 Forbidden — `{ "detail": "admin_required" }` (caller is not an admin)
     *   **Code**: 401 Unauthorized — missing/invalid token

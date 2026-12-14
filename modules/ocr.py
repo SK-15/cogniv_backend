@@ -6,6 +6,7 @@ from typing import Optional
 
 from google.genai import types
 from modules.llm import (
+    resolve_provider,
     ANTHROPIC_BETAS,
     ANTHROPIC_FALLBACKS,
     ANTHROPIC_MODEL,
@@ -52,6 +53,7 @@ async def extract_structured_text(
     )
     active_prompt = prompt if prompt else default_prompt
 
+    provider = resolve_provider(provider)
     try:
         if provider.lower() == "gemini":
             return await _extract_gemini(image_bytes, mime_type, active_prompt)
@@ -84,6 +86,7 @@ async def extract_text(
     )
     active_prompt = prompt if prompt else default_prompt
 
+    provider = resolve_provider(provider)
     try:
         if provider.lower() == "gemini":
             return await _extract_gemini_text(image_bytes, mime_type, active_prompt)

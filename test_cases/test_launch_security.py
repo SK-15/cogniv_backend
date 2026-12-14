@@ -91,7 +91,7 @@ class RateLimitTest(_ApiTest):
         self.assertEqual(codes, [200] * 5 + [429])
 
     def test_ai_answer_body_shape_unchanged(self):
-        async def gen(question, system_prompt=None):
+        async def gen(question, system_prompt=None, **kw):
             yield question
         self.patch("select_stream", return_value=gen)
         self.patch("insert_interview_response", new=mock.AsyncMock())
@@ -418,7 +418,7 @@ class StreamFailureTest(_ApiTest):
             time.sleep(0.01)
 
     def test_answer_interrupted_marker(self):
-        async def gen(question, system_prompt=None):
+        async def gen(question, system_prompt=None, **kw):
             yield "partial"
             raise RuntimeError("provider timeout")
         self.patch("select_stream", return_value=gen)
@@ -431,7 +431,7 @@ class StreamFailureTest(_ApiTest):
         self.assertEqual(save.await_args.args[3], "partial")
 
     def test_screen_interrupted_marker(self):
-        async def gen(prompt, system_prompt=None):
+        async def gen(prompt, system_prompt=None, **kw):
             raise RuntimeError("boom")
             yield  # pragma: no cover
         self.patch("select_stream", return_value=gen)
@@ -487,7 +487,7 @@ class ScreenAnalysisTest(_ApiTest):
     def test_answer_uses_resume_and_job_context(self):
         seen = {}
 
-        async def gen(prompt, system_prompt=None):
+        async def gen(prompt, system_prompt=None, **kw):
             seen["prompt"], seen["system"] = prompt, system_prompt
             yield "ok"
         self.patch("select_stream", return_value=gen)
@@ -501,7 +501,7 @@ class ScreenAnalysisTest(_ApiTest):
         self.assertIn("two sum?", seen["prompt"])
 
     def test_stream_headers_disable_proxy_buffering(self):
-        async def gen(prompt, system_prompt=None):
+        async def gen(prompt, system_prompt=None, **kw):
             yield "ok"
         self.patch("select_stream", return_value=gen)
         self.patch("insert_interview_response", new=mock.AsyncMock())
@@ -509,6 +509,45 @@ class ScreenAnalysisTest(_ApiTest):
         r = self._post()
         self.assertEqual(r.headers.get("x-accel-buffering"), "no")
         self.assertEqual(r.headers.get("cache-control"), "no-cache")
+
+
+class SessionHistoryTest(_ApiTest):
+    """GET /interview/session/{id}: a user's own past session with its questions and answers."""
+
+    def _detail(self):
+        return {
+            "id": SESSION, "profile_id": str(uuid4()), "profile_name": "Me",
+            "started_at": datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            "ended_at": datetime(2026, 12, 1, 10, 20, tzinfo=timezone.utc),
+            "job_title": "Engineer", "job_description": "Build things", "duration_seconds": 1200,
+            "responses": [{"id": 1, "query": "What is a mutex?", "response": "A lock.",
+                           "query_type": "transcript",
+                           "created_at": datetime(2026, 12, 1, 10, 5, tzinfo=timezone.utc)}],
+        }
+
+    def test_returns_session_with_answers(self):
+        get = self.patch("get_interview_session_detail", new=mock.AsyncMock(return_value=self._detail()))
+        r = self.client.get(f"/interview/session/{SESSION}")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["responses"][0]["query"], "What is a mutex?")
+        self.assertEqual(body["duration_seconds"], 1200)
+        self.assertEqual(get.await_args.args[0], USER)  # looked up for the caller only
+
+    def test_someone_elses_or_unknown_session_is_404(self):
+        self.patch("get_interview_session_detail", new=mock.AsyncMock(return_value=None))
+        self.assertEqual(self.client.get(f"/interview/session/{SESSION}").status_code, 404)
+
+    def test_bad_id_is_422(self):
+        get = self.patch("get_interview_session_detail", new=mock.AsyncMock())
+        self.assertEqual(self.client.get("/interview/session/not-a-uuid").status_code, 422)
+        get.assert_not_awaited()
+
+    def test_database_failure_is_a_clean_500(self):
+        self.patch("get_interview_session_detail", new=mock.AsyncMock(side_effect=RuntimeError("db down")))
+        r = self.client.get(f"/interview/session/{SESSION}")
+        self.assertEqual(r.status_code, 500)
+        self.assertNotIn("db down", r.text)
 
 
 class AnthropicStreamTest(unittest.TestCase):
@@ -549,7 +588,7 @@ class AnthropicStreamTest(unittest.TestCase):
         self.assertEqual(out, ["Hi"])
         self.assertEqual(seen["beta"], "server-side-fallback-2026-07-01")
         body = seen["body"]
-        self.assertEqual(body["model"], "claude-opus-5-5")
+        self.assertEqual(body["model"], "claude-sonnet-5-5")
         self.assertEqual(body["fallbacks"], "default")
         self.assertEqual(body["output_config"], {"effort": "low"})
         self.assertNotIn("thinking", body)

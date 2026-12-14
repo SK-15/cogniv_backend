@@ -72,7 +72,9 @@ async def list_interview_sessions(
                     s.ended_at,
                     s.job_title,
                     s.job_description,
-                    p.name AS profile_name
+                    s.duration_seconds,
+                    p.name AS profile_name,
+                    (SELECT count(*) FROM public.interview_responses r WHERE r.session_id = s.id)::int AS answer_count
                 FROM public.interview_sessions s
                 LEFT JOIN public.interview_profiles p ON p.id = s.profile_id
                 WHERE s.user_id = $1::uuid
@@ -234,6 +236,40 @@ async def interview_session_belongs_to_user(user_id: str, session_id: UUID) -> b
         return False
 
 
+async def get_interview_session_detail(user_id: str, session_id: UUID) -> dict | None:
+    """
+    One past session and everything asked and answered in it, oldest first.
+    None if the session does not exist or belongs to someone else.
+    Shape: { ...session fields, "responses": [ {id, query, response, query_type, created_at} ] }
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        session = await conn.fetchrow(
+            """
+            SELECT
+                s.id, s.profile_id, s.started_at, s.ended_at, s.job_title,
+                s.job_description, s.duration_seconds, p.name AS profile_name
+            FROM public.interview_sessions s
+            LEFT JOIN public.interview_profiles p ON p.id = s.profile_id
+            WHERE s.id = $1 AND s.user_id = $2::uuid
+            """,
+            session_id,
+            user_id,
+        )
+        if not session:
+            return None
+        responses = await conn.fetch(
+            """
+            SELECT id, query, response, query_type, created_at
+            FROM public.interview_responses
+            WHERE session_id = $1
+            ORDER BY created_at, id
+            """,
+            session_id,
+        )
+    return {**dict(session), "responses": [dict(r) for r in responses]}
+
+
 async def get_session_prompt_context(user_id: str, session_id: UUID) -> dict | None:
     """
     Returns resume + job context for a session owned by user, plus what is
@@ -299,3 +335,51 @@ async def insert_interview_response(
     except Exception as e:
         print(f"Error inserting interview response: {e}")
         return None
+
+
+async def get_recent_responses(user_id: str, session_id: UUID, limit: int = 30) -> list[dict]:
+    """
+    The session's most recent question/answer pairs, oldest first, as
+    [{query, response}]. Empty if the session is not the user's or on any error —
+    missing history must never block an answer.
+    """
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT r.query, r.response
+                FROM public.interview_responses r
+                JOIN public.interview_sessions s ON s.id = r.session_id
+                WHERE r.session_id = $1 AND s.user_id = $2::uuid
+                ORDER BY r.created_at DESC, r.id DESC
+                LIMIT $3
+                """,
+                session_id,
+                user_id,
+                limit,
+            )
+        return [dict(r) for r in reversed(rows)]
+    except Exception as e:
+        print(f"Error fetching recent interview responses: {e}")
+        return []
+
+
+async def set_response_feedback(user_id: str, response_id: UUID, rating: int, note: str | None) -> bool:
+    """Record a thumbs up (1) / down (-1) on one of the user's own answers. False if not theirs."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE public.interview_responses r
+            SET feedback = $3, feedback_note = $4, feedback_at = now()
+            FROM public.interview_sessions s
+            WHERE r.id = $1 AND s.id = r.session_id AND s.user_id = $2::uuid
+            RETURNING r.id
+            """,
+            response_id,
+            user_id,
+            rating,
+            note,
+        )
+    return row is not None
