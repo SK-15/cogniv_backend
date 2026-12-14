@@ -15,6 +15,15 @@ TRACKING_STARTED_ON = date(2026, 9, 12)
 DEFAULT_WINDOW_DAYS = 30
 MAX_WINDOW_DAYS = 365
 
+# A session's length. Prefer what the app reported; fall back to the clock
+# difference for rows ended before the app sent a duration.
+DURATION_SECONDS = (
+    "coalesce(nullif(duration_seconds, 0), extract(epoch FROM (ended_at - started_at))::int)"
+)
+
+# Buckets chosen around the two session caps: 10 minutes free, 30 minutes paid.
+DURATION_BUCKETS = ("<1 min", "1-5 min", "5-10 min", "10-20 min", "20-30 min", "30 min+")
+
 
 def _rate(numerator: int, denominator: int) -> float | None:
     """Conversion percentage, or None when there is no base to divide by."""
@@ -39,6 +48,12 @@ def _zero_filled(rows: list[dict], start: date, end: date, keys: tuple[str, ...]
         out.append(entry)
         cursor += timedelta(days=1)
     return out
+
+
+def _ordered_buckets(rows: list) -> list[dict]:
+    """Bucket counts in time order, including the buckets nobody landed in."""
+    counts = {r["bucket"]: int(r["sessions"]) for r in rows}
+    return [{"bucket": b, "sessions": counts.get(b, 0)} for b in DURATION_BUCKETS]
 
 
 async def get_admin_stats(days: int = DEFAULT_WINDOW_DAYS) -> dict:
@@ -201,6 +216,138 @@ async def get_admin_stats(days: int = DEFAULT_WINDOW_DAYS) -> dict:
             since,
         )
 
+        # ── desktop app: people, session length, session detail ─────────────
+        # Everything here but the event-derived rows comes from
+        # `interview_sessions`, so it is populated regardless of which app
+        # build a user is on. The event-derived rows stay empty until a build
+        # carrying analytics is released.
+        app_users = await conn.fetchrow(
+            """
+            SELECT
+                count(DISTINCT user_id) FILTER (WHERE started_at >= $1) AS active_window,
+                count(DISTINCT user_id) FILTER (WHERE started_at >= $2) AS active_7d,
+                count(DISTINCT user_id) AS active_total
+            FROM public.interview_sessions
+            """,
+            since,
+            now - timedelta(days=7),
+        )
+        repeat_users = await conn.fetchval(
+            """
+            SELECT count(*) FROM (
+                SELECT user_id FROM public.interview_sessions
+                WHERE started_at >= $1
+                GROUP BY user_id HAVING count(*) > 1
+            ) t
+            """,
+            since,
+        )
+        session_health = await conn.fetchrow(
+            """
+            SELECT
+                count(*) FILTER (WHERE started_at >= $1 AND ended_at IS NOT NULL) AS ended_window,
+                count(*) FILTER (WHERE started_at >= $1 AND ended_at IS NULL) AS open_window,
+                count(*) FILTER (
+                    WHERE ended_at IS NULL AND started_at < $2
+                ) AS stale_open
+            FROM public.interview_sessions
+            """,
+            since,
+            now - timedelta(hours=24),
+        )
+        duration = await conn.fetchrow(
+            f"""
+            SELECT
+                count(*) AS sample,
+                avg({DURATION_SECONDS})::int AS avg_seconds,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY {DURATION_SECONDS})::int AS median_seconds,
+                percentile_cont(0.9) WITHIN GROUP (ORDER BY {DURATION_SECONDS})::int AS p90_seconds,
+                coalesce(sum({DURATION_SECONDS}), 0)::bigint AS total_seconds
+            FROM public.interview_sessions
+            WHERE ended_at IS NOT NULL AND started_at >= $1
+            """,
+            since,
+        )
+        bucket_rows = await conn.fetch(
+            f"""
+            SELECT
+                CASE
+                    WHEN {DURATION_SECONDS} < 60 THEN '<1 min'
+                    WHEN {DURATION_SECONDS} < 300 THEN '1-5 min'
+                    WHEN {DURATION_SECONDS} < 600 THEN '5-10 min'
+                    WHEN {DURATION_SECONDS} < 1200 THEN '10-20 min'
+                    WHEN {DURATION_SECONDS} < 1800 THEN '20-30 min'
+                    ELSE '30 min+'
+                END AS bucket,
+                count(*) AS sessions
+            FROM public.interview_sessions
+            WHERE ended_at IS NOT NULL AND started_at >= $1
+            GROUP BY 1
+            """,
+            since,
+        )
+        top_user_rows = await conn.fetch(
+            """
+            SELECT u.email, count(*) AS sessions, max(s.started_at) AS last_session
+            FROM public.interview_sessions s
+            JOIN neon_auth."user" u ON u.id = s.user_id
+            WHERE s.started_at >= $1
+            GROUP BY u.email
+            ORDER BY count(*) DESC, max(s.started_at) DESC
+            LIMIT 10
+            """,
+            since,
+        )
+        role_rows = await conn.fetch(
+            """
+            SELECT nullif(btrim(job_title), '') AS job_title, count(*) AS sessions
+            FROM public.interview_sessions
+            WHERE started_at >= $1 AND nullif(btrim(job_title), '') IS NOT NULL
+            GROUP BY 1 ORDER BY 2 DESC LIMIT 10
+            """,
+            since,
+        )
+
+        # Event-derived: why a session ended, which tier ran it, which build.
+        reason_rows = await conn.fetch(
+            """
+            SELECT coalesce(meta->>'ended_reason', 'unknown') AS reason, count(*) AS sessions
+            FROM public.site_events
+            WHERE source = 'app' AND event = 'session_end' AND created_at >= $1
+            GROUP BY 1 ORDER BY 2 DESC
+            """,
+            since,
+        )
+        tier_rows = await conn.fetch(
+            """
+            SELECT coalesce(meta->>'plan_tier', 'unknown') AS plan_tier, count(*) AS sessions
+            FROM public.site_events
+            WHERE source = 'app' AND event = 'session_start' AND created_at >= $1
+            GROUP BY 1 ORDER BY 2 DESC
+            """,
+            since,
+        )
+        version_rows = await conn.fetch(
+            """
+            SELECT coalesce(app_version, 'unknown') AS app_version,
+                   count(DISTINCT visitor_id) AS installs
+            FROM public.site_events
+            WHERE source = 'app' AND created_at >= $1
+            GROUP BY 1 ORDER BY 2 DESC LIMIT 10
+            """,
+            since,
+        )
+        installs = await conn.fetchrow(
+            """
+            SELECT
+                count(DISTINCT visitor_id) AS installs,
+                count(*) FILTER (WHERE event = 'app_launch') AS launches
+            FROM public.site_events
+            WHERE source = 'app' AND created_at >= $1
+            """,
+            since,
+        )
+
     series = {
         r["day"]: {"signups": r["signups"]} for r in signup_rows
     }
@@ -262,4 +409,49 @@ async def get_admin_stats(days: int = DEFAULT_WINDOW_DAYS) -> dict:
             "countries": [dict(r) for r in countries],
         },
         "app_events": [dict(r) for r in app_rows],
+        "app": {
+            "users": {
+                "active_window": app_users["active_window"],
+                "active_7d": app_users["active_7d"],
+                "active_total": app_users["active_total"],
+                "repeat_window": repeat_users,
+                "sessions_per_active_user": (
+                    round(sessions_window / app_users["active_window"], 1)
+                    if app_users["active_window"]
+                    else None
+                ),
+                "share_of_signups": _rate(app_users["active_total"], users_total),
+            },
+            "sessions": {
+                "window": sessions_window,
+                "ended_window": session_health["ended_window"],
+                "open_window": session_health["open_window"],
+                "stale_open": session_health["stale_open"],
+                "completion_rate": _rate(session_health["ended_window"], sessions_window),
+            },
+            "duration": {
+                "sample": duration["sample"],
+                "avg_seconds": duration["avg_seconds"] or 0,
+                "median_seconds": duration["median_seconds"] or 0,
+                "p90_seconds": duration["p90_seconds"] or 0,
+                "total_hours": round(int(duration["total_seconds"] or 0) / 3600.0, 1),
+            },
+            "duration_buckets": _ordered_buckets(bucket_rows),
+            "ended_reasons": [dict(r) for r in reason_rows],
+            "by_tier": [dict(r) for r in tier_rows],
+            "versions": [dict(r) for r in version_rows],
+            "installs": {
+                "installs": installs["installs"],
+                "launches": installs["launches"],
+            },
+            "top_users": [
+                {
+                    "email": r["email"],
+                    "sessions": r["sessions"],
+                    "last_session": r["last_session"].isoformat() if r["last_session"] else None,
+                }
+                for r in top_user_rows
+            ],
+            "top_roles": [dict(r) for r in role_rows],
+        },
     }
