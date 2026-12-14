@@ -46,6 +46,8 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    # DEPLOY_HMAC_SECRET lives in the "Production" environment, not in repo-wide secrets.
+    environment: Production
     concurrency:
       group: deploy-phone
       cancel-in-progress: false
