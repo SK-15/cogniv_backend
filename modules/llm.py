@@ -41,7 +41,8 @@ _anthropic_client = anthropic.AsyncAnthropic(
     max_retries=LLM_MAX_RETRIES,
 )
 
-GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODEL = "gemini-3.8-flash"  # OCR / non-live work
+GEMINI_ANSWER_MAX_TOKENS = 3000
 ANTHROPIC_MODEL = "claude-opus-5-5"  # OCR / heavy extraction
 # Live coaching answers: Sonnet is as fast to first token here and far cheaper than Opus.
 ANTHROPIC_ANSWER_MODEL = "claude-sonnet-5-5"
@@ -181,12 +182,14 @@ async def stream_gemini(prompt: str, history: list = None, system_prompt: str | 
     config = types.GenerateContentConfig(
         system_instruction=str(system_prompt) if system_prompt else None,
         temperature=ANSWER_TEMPERATURE,
-        max_output_tokens=ANSWER_MAX_TOKENS_THINKING,
+        max_output_tokens=GEMINI_ANSWER_MAX_TOKENS,
+        # Thinking adds seconds before the first word; live answers skip it.
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
     )
 
     # google-genai >= 2: generate_content_stream is a coroutine that returns the async iterator.
     stream = await _gemini_client.aio.models.generate_content_stream(
-        model=GEMINI_MODEL,
+        model=settings.gemini_answer_model,
         contents=contents,
         config=config,
     )
