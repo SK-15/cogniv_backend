@@ -137,6 +137,12 @@ if __name__ == "__main__":
 
 
 class GeminiOnlyTest(unittest.TestCase):
+    def setUp(self):
+        # Without a Kimi key there is no fallback wrapper.
+        patcher = mock.patch.object(llm.settings, "kimi_api_key", "")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_everything_routes_to_gemini(self):
         for p in ("openai", "anthropic", "claude", "", None, "gemini", "GEMINI", "bogus"):
             with self.subTest(p):
@@ -147,3 +153,45 @@ class GeminiOnlyTest(unittest.TestCase):
         with mock.patch.object(llm, "ENABLED_PROVIDERS", {"gemini", "anthropic"}):
             self.assertIs(llm.select_stream("claude"), llm.stream_anthropic)
             self.assertIs(llm.select_stream("openai"), llm.stream_gemini)
+
+
+class KimiFallbackTest(unittest.IsolatedAsyncioTestCase):
+    async def _collect(self, fn):
+        return [c async for c in fn("q")]
+
+    def test_wrapper_only_when_key_set(self):
+        with mock.patch.object(llm.settings, "kimi_api_key", "k"):
+            self.assertIsNot(llm.select_stream("gemini"), llm.stream_gemini)
+        with mock.patch.object(llm.settings, "kimi_api_key", ""):
+            self.assertIs(llm.select_stream("gemini"), llm.stream_gemini)
+
+    async def test_falls_back_when_primary_fails_before_first_token(self):
+        async def bad(*a, **k):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            yield
+        async def good(*a, **k):
+            yield "from "
+            yield "kimi"
+        self.assertEqual(await self._collect(llm._with_fallback(bad, good)), ["from ", "kimi"])
+
+    async def test_no_fallback_after_text_started(self):
+        async def half(*a, **k):
+            yield "partial"
+            raise RuntimeError("boom")
+        async def good(*a, **k):
+            yield "never"
+        got = []
+        with self.assertRaises(RuntimeError):
+            async for c in llm._with_fallback(half, good)("q"):
+                got.append(c)
+        self.assertEqual(got, ["partial"])
+
+    async def test_primary_ok_skips_fallback(self):
+        async def ok(*a, **k):
+            yield "gemini"
+        calls = []
+        async def fb(*a, **k):
+            calls.append(1)
+            yield "kimi"
+        self.assertEqual(await self._collect(llm._with_fallback(ok, fb)), ["gemini"])
+        self.assertEqual(calls, [])
