@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", validation_alias=AliasChoices("GEMINI_API_KEY", "GENAI_API_KEY"))
     # Accepts both ANTHROPIC_API_KEY and CLAUDE_API_KEY from the environment
     anthropic_api_key: str = Field(default="", validation_alias=AliasChoices("ANTHROPIC_API_KEY", "CLAUDE_API_KEY"))
+    # Kimi (Moonshot AI), OpenAI-compatible. Used as the fallback when Gemini fails.
+    kimi_api_key: str = Field(default="", validation_alias=AliasChoices("KIMI_API_KEY", "KIMI_KEY", "MOONSHOT_API_KEY"))
+    kimi_base_url: str = "https://api.moonshot.ai/v1"
+    kimi_model: str = "kimi-k2.6"
     deepgram_api_key: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
