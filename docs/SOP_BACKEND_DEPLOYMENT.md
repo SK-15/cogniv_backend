@@ -17,14 +17,69 @@ GitHub Actions -> https://deploy.cogniv.co.in -> cloudflared -> localhost:9000 h
 
 | Thing | Value |
 |---|---|
-| SSH (from dev PC, same LAN) | `ssh -p 8022 u0_a617@192.168.1.9` (key login, no password) |
+| SSH (from dev PC, same LAN) | `ssh -p 8022 u0_a617@<phone-ip>` (key login, no password). **Current IP: `192.168.1.6`** (was `.9` until 2026-12-15) |
 | App dir on phone | `~/cogniv_backend` (git checkout of `master`) |
 | Deploy tooling on phone | `~/cogniv_deploy` |
 | Tunnel config | `~/.cloudflared/config.yml` (api.cogniv.co.in -> :8080, deploy.cogniv.co.in -> :9000) |
 | Boot script | `~/.termux/boot/start.sh` -> `deploy/phone/start-cogniv.sh` |
-| Phone IP | 192.168.1.9 can change; if SSH times out check the router / phone Wi-Fi first |
+| Phone IP | **Changes** (DHCP). If SSH times out, find it: see section 2a. Public `https://api.cogniv.co.in` keeps working regardless of the LAN IP, since it goes through the Cloudflare tunnel |
 
 Always use `ssh -o BatchMode=yes -o ConnectTimeout=10 ...` so a dead phone fails fast instead of hanging.
+
+### 2a. Phone IP changed? Find it
+
+Symptom: `ssh: connect to host 192.168.1.x port 8022: Connection timed out`, while `https://api.cogniv.co.in/health` is still 200 (the app is fine; only your LAN route moved).
+
+```bash
+# scan the LAN for the Termux sshd (port 8022); replace 192.168.1 with your subnet (`ip -4 addr | grep "inet 192"`)
+for i in $(seq 2 254); do (timeout 1 bash -c "echo >/dev/tcp/192.168.1.$i/8022" 2>/dev/null && echo "open 192.168.1.$i") & done; wait
+```
+
+Before trusting a new address, confirm it is the same phone by its host key fingerprint (ssh will otherwise stop with "Host key verification failed", which is correct; do NOT disable host key checking):
+
+```bash
+ssh-keyscan -p 8022 -t ecdsa,ed25519 <new-ip> 2>/dev/null | ssh-keygen -lf -
+# expected:
+#   256 SHA256:5X3t6wC4FPN1FT7H1+aOjus2bdXP85QOJBwW5k4nSE8  (ECDSA)
+#   256 SHA256:lhkHw+3yZgkpUzjsGDkMWl1Zy0s5oPOtLSuGzCIX3Uw  (ED25519)
+```
+
+If it matches, connect once with `-o StrictHostKeyChecking=accept-new`. If it does not match, it is a different device; stop.
+
+Permanent fix (recommended): give the phone a **DHCP reservation** in the router so its IP stops changing, then update the IP in this file.
+
+### 2b. Set up another machine (or another agent's machine) to check the phone's logs
+
+Prereqs: the new machine is on the same Wi-Fi/LAN as the phone, and someone with access to an already-authorised machine or the phone itself can add its key.
+
+1. **On the new machine**, make a key (skip if it has one):
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/cogniv_phone -C "cogniv-phone-<machine-name>"
+   cat ~/.ssh/cogniv_phone.pub        # public key: safe to share; NEVER share the file without .pub
+   ```
+2. **Authorise the key on the phone.** Either:
+   - from an already-authorised machine:
+     ```bash
+     ssh -p 8022 u0_a617@<phone-ip> 'cat >> ~/.ssh/authorized_keys' < ~/.ssh/cogniv_phone.pub   # run with the NEW key's .pub file
+     ```
+   - or on the phone in Termux: `echo '<paste public key line>' >> ~/.ssh/authorized_keys` (keep `chmod 600 ~/.ssh/authorized_keys`).
+   Password login is not set up; key only. The phone currently has 1 authorised key (the dev PC).
+3. **Find the phone's IP** (section 2a) and verify the host key fingerprint (section 2a) before the first connect.
+4. **Add an alias** on the new machine, `~/.ssh/config`:
+   ```
+   Host cogniv-phone
+       HostName 192.168.1.6          # update if the IP changes
+       Port 8022
+       User u0_a617
+       IdentityFile ~/.ssh/cogniv_phone
+       ServerAliveInterval 15
+       ConnectTimeout 10
+   ```
+5. **Test:** `ssh cogniv-phone 'tail -n 20 ~/cogniv_backend/app.log'`. Then use the commands in section 3 with `S='ssh cogniv-phone'`.
+6. **If sshd is not running** on the phone (connection refused): open Termux on the phone and run `sshd`. It starts at boot through Termux:Boot (`~/.termux/boot/start.sh`), but Android can kill Termux; keep battery optimisation off for Termux and Termux:Boot.
+7. **Revoke a machine:** remove its line from the phone's `~/.ssh/authorized_keys` (the comment at the end of each line is the machine name).
+
+Not on the same LAN (remote)? SSH to the phone is LAN-only. Use the public API (`/health`) for liveness, or ask the owner; do not expose port 8022 through the tunnel.
 
 ## 3. Logs: where to look
 
@@ -39,7 +94,7 @@ Always use `ssh -o BatchMode=yes -o ConnectTimeout=10 ...` so a dead phone fails
 Quick read-only checks:
 
 ```bash
-S='ssh -o BatchMode=yes -o ConnectTimeout=10 -p 8022 u0_a617@192.168.1.9'
+S='ssh -o BatchMode=yes -o ConnectTimeout=10 -p 8022 u0_a617@192.168.1.6'   # update IP if it changed (section 2a)
 $S 'tail -n 80 ~/cogniv_backend/app.log'                       # recent API log
 $S 'grep -nE "ERROR|WARNING|Traceback| 40[0-9] | 50[0-9] " ~/cogniv_backend/app.log | tail -40'
 $S 'tail -n 6 ~/cogniv_deploy/deploy.log'                       # deployed SHA ("OK now at <sha>")
@@ -82,6 +137,7 @@ Known recurring cause: `cloudflared` stays alive but loses its edge connection a
 - Never print, log, commit or paste key values. Compare lengths/prefixes only.
 - Do not edit the phone's `.env`, kill processes, or push to `master` without the user's OK (production, outward-facing).
 - Known past gotcha: `GENAI_API_KEY` was two keys joined with `#` (invalid). One key per line.
+- Setting a key on the phone without printing it: pipe it over SSH to a temp file, merge it into `.env` with a small script, delete the temp file. Back up first (`cp .env .env.bak-<why>`) and delete old backups afterwards: they contain old keys.
 - `DEEPGRAM_API_KEY` must have **Member or higher** permission or `/deepgram/token` returns 502 (`POST /v1/auth/grant` -> 403).
 
 ## 7. Related components
@@ -90,7 +146,12 @@ Known recurring cause: `cloudflared` stays alive but loses its edge connection a
 - Website: `~/Projects/cognive` (Vercel), `cogniv-app` docs.
 - DB: Neon Postgres (+ Neon Auth, `neon_auth."user"` holds roles; admin = `role='admin'`).
 - Auth: app-issued HS256 JWTs (1 h access, 30 d rotating refresh). Refresh-token **reuse beyond 30 s revokes all of that user's sessions**; shows as `Refresh token reuse for user ...; revoking all sessions` in app.log, then 401s.
-- LLM: Gemini only (`modules/llm.py` `ENABLED_PROVIDERS`). Free-tier key = 20 req/day, then 429.
+- LLM (`modules/llm.py`): **Gemini primary, Kimi (Moonshot) fallback.**
+  - Answers use `GEMINI_ANSWER_MODEL` (default `gemini-3.5-flash`, thinking off, ~0.8 s to first word; benchmarked 2026-12-15). OCR uses `gemini-3.8-flash`.
+  - If Gemini raises an error **before the first token** (e.g. `429 RESOURCE_EXHAUSTED` quota), the same request is retried on Kimi (`KIMI_MODEL`, default `kimi-k2.6`, thinking disabled, base URL `https://api.moonshot.ai/v1`). Errors after text has started are not retried. Look for `LLM stream_gemini failed before first token ... falling back to stream_kimi` in `app.log`.
+  - Keys in `.env` (both phone and dev PC): `GENAI_API_KEY` (one key, no `#`), `KIMI_API_KEY`. Without `KIMI_API_KEY` there is no fallback.
+  - The Gemini key currently in use is the one from the Kitab CMS project, so quota/billing is shared with it. The old free-tier key allowed only 20 req/day.
+  - Provider requests from old clients (`openai`/`anthropic`) are routed to Gemini (`ENABLED_PROVIDERS`).
 
 ## 8. Stale references (still point at Render, not yet changed)
 
